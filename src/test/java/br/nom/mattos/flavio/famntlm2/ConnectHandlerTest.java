@@ -60,7 +60,9 @@ class ConnectHandlerTest {
                 assertEquals("127.0.0.1", request.targetHost());
                 assertEquals(targetPort, request.targetPort());
 
-                Thread handlerThread = new Thread(new ConnectHandler(handlerClientSocket, request), "connect-handler");
+                Thread handlerThread = new Thread(
+                        new ConnectHandler(handlerClientSocket, request, UpstreamConnector.direct()),
+                        "connect-handler");
                 handlerThread.start();
 
                 byte[] expectedResponse = "HTTP/1.1 200 Connection established\r\n\r\n"

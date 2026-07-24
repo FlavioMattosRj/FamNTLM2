@@ -7,9 +7,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Proxy;
-import java.net.ProxySelector;
 import java.net.Socket;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -23,10 +20,11 @@ import java.util.Set;
 
 /**
  * Trata requisições HTTP "normais" (GET, POST, etc. - tudo que não é CONNECT):
- * resolve o destino (direto ou via proxy do sistema), reescreve a request line
- * quando necessário, repassa headers e corpo, e faz streaming da resposta de volta
- * ao cliente. Reutiliza a conexão upstream entre requisições quando possível
- * (keep-alive) e mantém o loop rodando enquanto cliente e upstream permitirem.
+ * resolve o destino via {@link UpstreamConnector} (direto ou por um dos proxies do
+ * {@code cntlm.ini}, com failover), reescreve a request line quando necessário,
+ * repassa headers e corpo, e faz streaming da resposta de volta ao cliente.
+ * Reutiliza a conexão upstream entre requisições quando possível (keep-alive) e
+ * mantém o loop rodando enquanto cliente e upstream permitirem.
  *
  * <p>Não implementa autenticação NTLM: um 407 vindo do proxy upstream é apenas
  * repassado ao cliente como qualquer outra resposta.</p>
@@ -35,7 +33,6 @@ public class HttpForwardHandler implements Runnable {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(HttpForwardHandler.class);
 
-    private static final int CONNECT_TIMEOUT_MS = 10_000;
     private static final int RELAY_BUFFER_SIZE = 8192;
 
     private static final Set<String> HOP_BY_HOP_REQUEST_HEADERS = Set.of(
@@ -46,17 +43,20 @@ public class HttpForwardHandler implements Runnable {
 
     private final Socket clientSocket;
     private final HttpRequest initialRequest;
+    private final UpstreamConnector upstreamConnector;
 
     private Socket upstreamSocket;
-    private String upstreamConnectHost;
-    private int upstreamConnectPort;
+    private CntlmConfig.HostPort currentProxy;
+    private String directTargetHost;
+    private int directTargetPort;
 
-    public HttpForwardHandler(Socket clientSocket, HttpRequest initialRequest) {
+    public HttpForwardHandler(Socket clientSocket, HttpRequest initialRequest, UpstreamConnector upstreamConnector) {
         if (initialRequest.isConnect()) {
             throw new IllegalArgumentException("HttpForwardHandler não trata requisições CONNECT");
         }
         this.clientSocket = clientSocket;
         this.initialRequest = initialRequest;
+        this.upstreamConnector = upstreamConnector;
     }
 
     @Override
@@ -96,14 +96,12 @@ public class HttpForwardHandler implements Runnable {
             return false;
         }
 
-        UpstreamTarget target = resolveUpstreamTarget(request);
-
         try {
-            ensureUpstreamConnection(target);
-            sendRequest(request, target);
+            ensureUpstreamConnection(request.targetHost(), request.targetPort());
+            sendRequest(request);
         } catch (IOException e) {
             LOGGER.error("Falha ao encaminhar requisição ao destino {}:{} (cliente={}, \"{}\")",
-                    target.connectHost(), target.connectPort(), clientAddress, request.rawFirstLine(), e);
+                    request.targetHost(), request.targetPort(), clientAddress, request.rawFirstLine(), e);
             closeUpstream();
             sendBadGateway(clientSocket);
             return false;
@@ -111,10 +109,10 @@ public class HttpForwardHandler implements Runnable {
 
         ResponseSummary response;
         try {
-            response = receiveAndRelayResponse(request, clientAddress, target);
+            response = receiveAndRelayResponse(request, clientAddress);
         } catch (IOException e) {
-            LOGGER.error("Falha ao ler/repassar resposta de {}:{} (cliente={}, \"{}\")",
-                    target.connectHost(), target.connectPort(), clientAddress, request.rawFirstLine(), e);
+            LOGGER.error("Falha ao ler/repassar resposta de {} (cliente={}, \"{}\")",
+                    describeUpstream(), clientAddress, request.rawFirstLine(), e);
             closeUpstream();
             return false;
         }
@@ -126,61 +124,53 @@ public class HttpForwardHandler implements Runnable {
     }
 
     // ---------------------------------------------------------------
-    // Resolução de destino (direto vs. proxy do sistema)
+    // Resolução de destino (direto vs. proxy do cntlm.ini, via UpstreamConnector)
     // ---------------------------------------------------------------
 
-    private UpstreamTarget resolveUpstreamTarget(HttpRequest request) {
-        URI probeUri = URI.create("http://" + formatAuthority(request.targetHost(), request.targetPort()));
-        List<Proxy> proxies = ProxySelector.getDefault().select(probeUri);
-        for (Proxy proxy : proxies) {
-            if (proxy.type() == Proxy.Type.HTTP && proxy.address() instanceof InetSocketAddress proxyAddress) {
-                return new UpstreamTarget(proxyAddress.getHostString(), proxyAddress.getPort(), true,
-                        request.targetHost(), request.targetPort());
-            }
-        }
-        return new UpstreamTarget(request.targetHost(), request.targetPort(), false,
-                request.targetHost(), request.targetPort());
-    }
-
-    private void ensureUpstreamConnection(UpstreamTarget target) throws IOException {
-        boolean reusable = upstreamSocket != null
-                && !upstreamSocket.isClosed()
-                && target.connectHost().equals(upstreamConnectHost)
-                && target.connectPort() == upstreamConnectPort;
-
-        if (reusable) {
-            LOGGER.debug("Reutilizando conexão upstream {}:{}", upstreamConnectHost, upstreamConnectPort);
+    private void ensureUpstreamConnection(String targetHost, int targetPort) throws IOException {
+        if (canReuseUpstream(targetHost, targetPort)) {
+            LOGGER.debug("Reutilizando conexão upstream existente ({})", describeUpstream());
             return;
         }
 
         closeUpstream();
 
-        Socket socket = new Socket();
-        InetSocketAddress connectAddress = new InetSocketAddress(target.connectHost(), target.connectPort());
-        try {
-            socket.connect(connectAddress, CONNECT_TIMEOUT_MS);
-        } catch (IOException e) {
-            if (target.throughProxy()) {
-                URI destinationUri = URI.create(
-                        "http://" + formatAuthority(target.destinationHost(), target.destinationPort()));
-                ProxySelector.getDefault().connectFailed(destinationUri, connectAddress, e);
-            }
-            throw e;
-        }
+        UpstreamConnector.UpstreamConnection connection = upstreamConnector.connect(targetHost, targetPort);
+        upstreamSocket = connection.socket();
+        currentProxy = connection.proxy();
+        directTargetHost = targetHost;
+        directTargetPort = targetPort;
+    }
 
-        upstreamSocket = socket;
-        upstreamConnectHost = target.connectHost();
-        upstreamConnectPort = target.connectPort();
-        LOGGER.info("Nova conexão upstream aberta: {}:{} (viaProxyDoSistema={})",
-                target.connectHost(), target.connectPort(), target.throughProxy());
+    /**
+     * Uma conexão via proxy é agnóstica ao destino (o mesmo proxy pode servir hosts
+     * diferentes em requisições sucessivas), então é reaproveitável para qualquer novo
+     * destino que também não seja NoProxy. Uma conexão direta só serve o destino exato
+     * com o qual foi aberta.
+     */
+    private boolean canReuseUpstream(String targetHost, int targetPort) {
+        if (upstreamSocket == null || upstreamSocket.isClosed()) {
+            return false;
+        }
+        if (currentProxy != null) {
+            return !upstreamConnector.isNoProxy(targetHost);
+        }
+        return targetHost.equals(directTargetHost) && targetPort == directTargetPort;
+    }
+
+    private String describeUpstream() {
+        return currentProxy != null
+                ? currentProxy.host() + ":" + currentProxy.port() + " (proxy)"
+                : directTargetHost + ":" + directTargetPort + " (direto)";
     }
 
     private void closeUpstream() {
         if (upstreamSocket != null) {
             closeQuietly(upstreamSocket);
             upstreamSocket = null;
-            upstreamConnectHost = null;
-            upstreamConnectPort = 0;
+            currentProxy = null;
+            directTargetHost = null;
+            directTargetPort = 0;
         }
     }
 
@@ -188,7 +178,7 @@ public class HttpForwardHandler implements Runnable {
     // Envio da requisição ao upstream
     // ---------------------------------------------------------------
 
-    private void sendRequest(HttpRequest request, UpstreamTarget target) throws IOException {
+    private void sendRequest(HttpRequest request) throws IOException {
         InputStream clientIn = clientSocket.getInputStream();
 
         String transferEncodingValue = request.firstHeader("Transfer-Encoding");
@@ -201,7 +191,7 @@ public class HttpForwardHandler implements Runnable {
         byte[] bufferedChunkedBody = chunkedRequestBody ? readChunkedBodyFully(clientIn) : null;
 
         Map<String, List<String>> headersToForward = filterHopByHopHeaders(request.headers());
-        String requestLine = buildRequestLine(request, target);
+        String requestLine = buildRequestLine(request);
 
         StringBuilder head = new StringBuilder();
         head.append(requestLine).append("\r\n");
@@ -216,6 +206,12 @@ public class HttpForwardHandler implements Runnable {
         }
         if (!hasHost) {
             head.append("Host: ").append(formatAuthority(request.targetHost(), request.targetPort())).append("\r\n");
+        }
+        if (currentProxy != null) {
+            String authHeader = upstreamConnector.buildProxyAuthorizationHeaderValue();
+            if (authHeader != null) {
+                head.append("Proxy-Authorization: ").append(authHeader).append("\r\n");
+            }
         }
         if (chunkedRequestBody) {
             head.append("Content-Length: ").append(bufferedChunkedBody.length).append("\r\n");
@@ -247,9 +243,9 @@ public class HttpForwardHandler implements Runnable {
         return filtered;
     }
 
-    private static String buildRequestLine(HttpRequest request, UpstreamTarget target) {
+    private String buildRequestLine(HttpRequest request) {
         String path = originFormPath(extractRequestTarget(request));
-        String requestTarget = target.throughProxy()
+        String requestTarget = currentProxy != null
                 ? "http://" + formatAuthority(request.targetHost(), request.targetPort()) + path
                 : path;
         return request.method() + " " + requestTarget + " " + request.httpVersion();
@@ -281,15 +277,14 @@ public class HttpForwardHandler implements Runnable {
     // Recebimento e streaming da resposta
     // ---------------------------------------------------------------
 
-    private ResponseSummary receiveAndRelayResponse(HttpRequest request, String clientAddress, UpstreamTarget target)
+    private ResponseSummary receiveAndRelayResponse(HttpRequest request, String clientAddress)
             throws IOException {
         InputStream upstreamIn = upstreamSocket.getInputStream();
         OutputStream clientOut = clientSocket.getOutputStream();
 
         String statusLine = HttpRequestParser.readLine(upstreamIn);
         if (statusLine == null) {
-            throw new IOException("Upstream " + target.connectHost() + ":" + target.connectPort()
-                    + " fechou a conexão antes de enviar a resposta");
+            throw new IOException("Upstream " + describeUpstream() + " fechou a conexão antes de enviar a resposta");
         }
 
         List<String> headerLines = new ArrayList<>();
@@ -348,8 +343,7 @@ public class HttpForwardHandler implements Runnable {
         }
 
         LOGGER.info("cliente={} destino={} \"{}\" -> {} ({} bytes de corpo)",
-                clientAddress, target.connectHost() + ":" + target.connectPort(),
-                request.rawFirstLine(), statusCode, bodyBytes);
+                clientAddress, describeUpstream(), request.rawFirstLine(), statusCode, bodyBytes);
 
         return new ResponseSummary(statusCode, upstreamWantsClose, bodyCloseDelimited);
     }
@@ -545,10 +539,6 @@ public class HttpForwardHandler implements Runnable {
         } catch (IOException e) {
             LOGGER.debug("Erro ao fechar socket {}", socket, e);
         }
-    }
-
-    private record UpstreamTarget(String connectHost, int connectPort, boolean throughProxy,
-                                   String destinationHost, int destinationPort) {
     }
 
     private record ResponseSummary(int statusCode, boolean upstreamWantsClose, boolean bodyCloseDelimited) {

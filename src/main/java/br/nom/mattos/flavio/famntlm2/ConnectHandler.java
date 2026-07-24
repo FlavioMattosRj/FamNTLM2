@@ -6,7 +6,6 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -16,16 +15,20 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Trata requisições CONNECT: abre um túnel TCP com o host de destino e faz o relay
- * bidirecional dos bytes crus entre cliente e destino (usado tipicamente para HTTPS,
- * onde o proxy não decodifica o conteúdo, apenas encaminha os bytes).
+ * Trata requisições CONNECT: abre um túnel TCP com o host de destino (direto ou via
+ * um dos proxies do {@code cntlm.ini}, através do {@link UpstreamConnector}) e faz o
+ * relay bidirecional dos bytes crus entre cliente e destino (usado tipicamente para
+ * HTTPS, onde o proxy não decodifica o conteúdo, apenas encaminha os bytes).
+ *
+ * <p>Se o CONNECT for roteado por um proxy upstream e este recusar (ex.: 407 — sem
+ * NTLM implementado ainda), a recusa é repassada ao cliente original tal como veio,
+ * em vez de fingir que o túnel foi estabelecido.</p>
  */
 public class ConnectHandler implements Runnable {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(ConnectHandler.class);
 
     private static final int RELAY_BUFFER_SIZE = 8192;
-    private static final int CONNECT_TIMEOUT_MS = 10_000;
 
     private static final byte[] CONNECTION_ESTABLISHED_RESPONSE =
             "HTTP/1.1 200 Connection established\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
@@ -34,14 +37,16 @@ public class ConnectHandler implements Runnable {
 
     private final Socket clientSocket;
     private final HttpRequest request;
+    private final UpstreamConnector upstreamConnector;
 
-    public ConnectHandler(Socket clientSocket, HttpRequest request) {
+    public ConnectHandler(Socket clientSocket, HttpRequest request, UpstreamConnector upstreamConnector) {
         if (!request.isConnect()) {
             throw new IllegalArgumentException(
                     "ConnectHandler requer uma requisição CONNECT, recebido: " + request.method());
         }
         this.clientSocket = clientSocket;
         this.request = request;
+        this.upstreamConnector = upstreamConnector;
     }
 
     @Override
@@ -50,10 +55,15 @@ public class ConnectHandler implements Runnable {
         String targetAddress = request.targetHost() + ":" + request.targetPort();
         Instant start = Instant.now();
 
-        Socket targetSocket;
+        UpstreamConnector.UpstreamConnection connection;
         try {
-            targetSocket = new Socket();
-            targetSocket.connect(new InetSocketAddress(request.targetHost(), request.targetPort()), CONNECT_TIMEOUT_MS);
+            connection = upstreamConnector.connectTunnel(request.targetHost(), request.targetPort());
+        } catch (UpstreamConnector.ProxyConnectRejectedException e) {
+            LOGGER.warn("Proxy upstream recusou o CONNECT para {} (cliente={}): {}",
+                    targetAddress, clientAddress, e.getMessage());
+            relayProxyRejection(clientSocket, e);
+            closeQuietly(clientSocket);
+            return;
         } catch (IOException e) {
             LOGGER.error("Falha ao conectar ao destino {} (cliente={})", targetAddress, clientAddress, e);
             sendBadGateway(clientSocket);
@@ -61,7 +71,9 @@ public class ConnectHandler implements Runnable {
             return;
         }
 
-        LOGGER.info("Túnel CONNECT aberto: cliente={} destino={}", clientAddress, targetAddress);
+        Socket targetSocket = connection.socket();
+        LOGGER.info("Túnel CONNECT aberto: cliente={} destino={} via={}", clientAddress, targetAddress,
+                connection.isDirect() ? "direto" : connection.proxy().host() + ":" + connection.proxy().port());
 
         try {
             sendConnectionEstablished(clientSocket);
@@ -121,6 +133,18 @@ public class ConnectHandler implements Runnable {
         OutputStream out = clientSocket.getOutputStream();
         out.write(CONNECTION_ESTABLISHED_RESPONSE);
         out.flush();
+    }
+
+    private static void relayProxyRejection(Socket clientSocket, UpstreamConnector.ProxyConnectRejectedException e) {
+        try {
+            String response = e.statusLine() + "\r\n\r\n";
+            OutputStream out = clientSocket.getOutputStream();
+            out.write(response.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+        } catch (IOException ioException) {
+            LOGGER.debug("Não foi possível repassar a recusa do proxy ao cliente {}",
+                    clientSocket.getRemoteSocketAddress(), ioException);
+        }
     }
 
     private static void sendBadGateway(Socket clientSocket) {

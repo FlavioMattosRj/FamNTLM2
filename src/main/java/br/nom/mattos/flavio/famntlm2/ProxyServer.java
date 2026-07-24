@@ -6,6 +6,8 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.file.Path;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -16,16 +18,22 @@ public class ProxyServer {
     private static final int DEFAULT_PORT = 3128;
 
     private final int port;
+    private final ProxyRuntimeContext context;
     private final ExecutorService connectionExecutor;
     private volatile ServerSocket serverSocket;
     private volatile boolean running;
 
     public ProxyServer() {
-        this(DEFAULT_PORT);
+        this(DEFAULT_PORT, ProxyRuntimeContext.direct(DEFAULT_PORT));
     }
 
     public ProxyServer(int port) {
+        this(port, ProxyRuntimeContext.direct(port));
+    }
+
+    public ProxyServer(int port, ProxyRuntimeContext context) {
         this.port = port;
+        this.context = context;
         this.connectionExecutor = Executors.newVirtualThreadPerTaskExecutor();
     }
 
@@ -38,15 +46,40 @@ public class ProxyServer {
             throw new RuntimeException("Não foi possível iniciar o ProxyServer na porta " + port, e);
         }
         Runtime.getRuntime().addShutdownHook(new Thread(this::stop, "proxy-shutdown-hook"));
-        LOGGER.info("ProxyServer iniciado na porta {}", port);
+        logStartupSummary();
         acceptLoop();
+    }
+
+    private void logStartupSummary() {
+        LOGGER.info("ProxyServer iniciado — porta de escuta: {}", port);
+
+        List<CntlmConfig.ListenAddress> configuredListen = context.config() == null
+                ? List.of() : context.config().listenAddresses();
+        if (!configuredListen.isEmpty()) {
+            LOGGER.info("Listen configurado(s) no cntlm.ini (informativo; bind múltiplo ainda não implementado): {}",
+                    configuredListen);
+        }
+
+        List<CntlmConfig.HostPort> proxies = context.upstreamProxies();
+        if (proxies.isEmpty()) {
+            LOGGER.info("Proxy upstream: nenhum configurado (modo direto)");
+        } else {
+            for (CntlmConfig.HostPort proxy : proxies) {
+                LOGGER.info("Proxy upstream configurado: {}:{}", proxy.host(), proxy.port());
+            }
+        }
+
+        LOGGER.info("Modo de autenticação: {}", context.describeAuthMode());
+
+        List<String> noProxy = context.noProxyPatterns();
+        LOGGER.info("NoProxy: {}", noProxy.isEmpty() ? "(nenhum padrão configurado)" : noProxy);
     }
 
     private void acceptLoop() {
         while (running) {
             try {
                 Socket clientSocket = serverSocket.accept();
-                connectionExecutor.submit(new ConnectionHandler(clientSocket));
+                connectionExecutor.submit(new ConnectionHandler(clientSocket, context));
             } catch (IOException e) {
                 if (running) {
                     LOGGER.error("Erro ao aceitar conexão", e);
@@ -84,7 +117,36 @@ public class ProxyServer {
 
     public static void main(String[] args) {
         int port = resolvePort(args);
-        new ProxyServer(port).start();
+        ProxyRuntimeContext context = resolveRuntimeContext(args, port);
+        new ProxyServer(port, context).start();
+    }
+
+    private static ProxyRuntimeContext resolveRuntimeContext(String[] args, int port) {
+        String configPath = extractArgValue(args, "--config");
+        if (configPath == null) {
+            LOGGER.info("Nenhum --config informado; operando em modo direto (sem proxy upstream)");
+            return ProxyRuntimeContext.direct(port);
+        }
+
+        try {
+            CntlmConfig config = CntlmConfig.parse(Path.of(configPath));
+            ProxyHealthChecker.checkAll(config);
+            CredentialStore credentials = CredentialStore.resolve(args, config);
+            UpstreamConnector connector = new UpstreamConnector(config, credentials);
+            return new ProxyRuntimeContext(connector, new ProxyStatus(), config, credentials, port);
+        } catch (IOException e) {
+            LOGGER.error("Falha ao carregar configuração de {}", configPath, e);
+            throw new RuntimeException("Não foi possível carregar " + configPath, e);
+        }
+    }
+
+    private static String extractArgValue(String[] args, String flag) {
+        for (int i = 0; i < args.length - 1; i++) {
+            if (flag.equals(args[i])) {
+                return args[i + 1];
+            }
+        }
+        return null;
     }
 
     private static int resolvePort(String[] args) {
