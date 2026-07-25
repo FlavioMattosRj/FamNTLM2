@@ -150,14 +150,13 @@ public class ProxyServer {
     }
 
     private static int resolvePort(String[] args) {
-        for (int i = 0; i < args.length - 1; i++) {
-            if ("--port".equals(args[i])) {
-                try {
-                    return Integer.parseInt(args[i + 1]);
-                } catch (NumberFormatException e) {
-                    LOGGER.warn("Valor inválido para --port '{}', usando padrão {}", args[i + 1], DEFAULT_PORT);
-                    return DEFAULT_PORT;
-                }
+        String portArg = extractArgValue(args, "--port");
+        if (portArg != null) {
+            try {
+                return Integer.parseInt(portArg);
+            } catch (NumberFormatException e) {
+                LOGGER.warn("Valor inválido para --port '{}', usando padrão {}", portArg, DEFAULT_PORT);
+                return DEFAULT_PORT;
             }
         }
         if (args.length > 0) {
